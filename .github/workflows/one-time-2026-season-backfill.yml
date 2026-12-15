@@ -1,0 +1,36 @@
+name: One-time 2026 Sleeper Regular Season Backfill
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reconstruct:
+    name: Retrieve and validate Weeks 1–14
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out Sleeper dynasty repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Sleeper API dependency
+        run: python -m pip install requests
+
+      - name: Retrieve full 2026 regular-season results
+        run: python scripts/season_2026_backfill.py --output season_backfill_output
+
+      - name: Preserve results and validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dynasty-sleeper-2026-regular-season-backfill
+          path: season_backfill_output/
+          if-no-files-found: error
+          retention-days: 90
