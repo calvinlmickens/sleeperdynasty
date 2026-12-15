@@ -21,7 +21,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install Sleeper API dependency
-        run: python -m pip install requests
+        run: python -m pip install requests pandas
 
       - name: Retrieve full 2026 regular-season results
         run: |
