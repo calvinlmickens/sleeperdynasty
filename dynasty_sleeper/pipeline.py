@@ -15,7 +15,7 @@ from .client import SleeperClient
 from .config import DEFAULT_CONFIG, LeagueConfig
 from .normalize import normalize_league_state, normalize_transactions
 from .reconcile import reconcile_snapshot, critical_failures, reconcile_roster_delta
-from .matchup import load_enrichment, build_weekly_matchup_context, build_weekly_matchup_summary, write_framework_packet
+from .matchup import load_enrichment, build_weekly_matchup_context, build_weekly_matchup_summary, write_framework_packet, first_round_bye_rosters
 from .enrichment import build_auto_player_week_context
 from .waiver import build_waiver_watch
 from .league_final import build_league_final
@@ -312,10 +312,21 @@ def _build_live_week_outputs(
     matchup_count = int(scoreboard["matchup_id"].nunique()) if not scoreboard.empty else 0
     if team_count != EXPECTED_LIVE_SCOREBOARD_TEAMS:
         errors.append(f"expected {EXPECTED_LIVE_SCOREBOARD_TEAMS} teams, found {team_count}")
-    if matchup_count != EXPECTED_LIVE_SCOREBOARD_MATCHUPS:
-        errors.append(f"expected {EXPECTED_LIVE_SCOREBOARD_MATCHUPS} matchups, found {matchup_count}")
+    bye_rosters = first_round_bye_rosters(league, matchups, week) if not finalize_week else set()
+    expected_matchups = EXPECTED_LIVE_SCOREBOARD_MATCHUPS - len(bye_rosters) // 2
+    if matchup_count != expected_matchups:
+        errors.append(f"expected {expected_matchups} matchups, found {matchup_count}")
     if not scoreboard.empty:
-        invalid_matchups = scoreboard.groupby("matchup_id", dropna=False)["roster_id"].nunique()
+        null_rosters = set(scoreboard.loc[scoreboard["matchup_id"].isna(), "roster_id"].astype(int))
+        if null_rosters != bye_rosters:
+            errors.append(f"unexpected missing matchup IDs: {sorted(null_rosters - bye_rosters)}")
+        paired = scoreboard[scoreboard["matchup_id"].notna()]
+        invalid_matchups = paired.groupby("matchup_id")["roster_id"].nunique()
+        if bye_rosters:
+            mask = scoreboard["roster_id"].isin(bye_rosters)
+            scoreboard.loc[mask, "matchup_status"] = "BYE"
+            scoreboard.loc[mask, "matchup_status_basis"] = "VERIFIED_FIRST_ROUND_PLAYOFF_BYE"
+            player_scores.loc[player_scores["roster_id"].isin(bye_rosters), "opponent_roster_id"] = None
         invalid_matchups = invalid_matchups[invalid_matchups != 2]
         if not invalid_matchups.empty:
             errors.append(f"matchups without exactly two teams: {invalid_matchups.index.tolist()}")
@@ -624,7 +635,8 @@ def run_refresh(
     live_player_scores.to_csv(live_player_scores_path, index=False)
 
 
-    matchup_context, matchup_meta = build_weekly_matchup_context(league, state, target_roster_id, week, enrichment) if target_roster_id is not None else (pd.DataFrame(), {"status": "FAIL", "reason": "target_roster_unresolved"})
+    bye_rosters = first_round_bye_rosters(league, matchups, week) if not finalize_week else set()
+    matchup_context, matchup_meta = build_weekly_matchup_context(league, state, target_roster_id, week, enrichment, bye_rosters) if target_roster_id is not None else (pd.DataFrame(), {"status": "FAIL", "reason": "target_roster_unresolved"})
     matchup_context.to_csv(matchup_context_path, index=False)
     matchup_summary = build_weekly_matchup_summary(matchup_context, matchup_meta, enrichment_status)
     matchup_summary.to_csv(matchup_summary_path, index=False)
@@ -656,7 +668,7 @@ def run_refresh(
         "PASS"
         if not failures
         and not delta_failures
-        and matchup_meta.get("status") == "PASS"
+        and (matchup_meta.get("status") == "PASS" or (not finalize_week and matchup_meta.get("status") == "BYE"))
         and live_scoreboard_validation["status"] == "PASS"
         and waiver_meta["status"] == "PASS"
         else "FAIL"
@@ -691,6 +703,7 @@ def run_refresh(
         "critical_reconciliation_failures": failures,
         "unreconciled_roster_delta_player_ids": delta_failures,
         "matchup_derivation_status": matchup_meta.get("status"),
+        "playoff_bye_roster_ids": sorted(bye_rosters),
         "opponent_roster_id": matchup_meta.get("opponent_roster_id"),
         "opponent_team_name": matchup_meta.get("opponent_team_name"),
         "external_enrichment_status": enrichment_status,
@@ -746,6 +759,7 @@ def run_refresh(
         "target_roster_id": target_roster_id,
         "critical_failures": failures
         + (["UNRECONCILED_ROSTER_DELTA"] if delta_failures else [])
+        + (["MATCHUP_DERIVATION_FAILED"] if matchup_meta.get("status") not in ({"PASS", "BYE"} if not finalize_week else {"PASS"}) else [])
         + (["LIVE_SCOREBOARD_VALIDATION_FAILED"] if live_scoreboard_validation["status"] != "PASS" else [])
         + (["WAIVER_WATCH_VALIDATION_FAILED"] if waiver_meta["status"] != "PASS" else []),
     }
