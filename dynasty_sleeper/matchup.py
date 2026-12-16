@@ -57,12 +57,39 @@ def _slot_by_starter_order(league: dict[str, Any]) -> dict[int, str]:
     return {i: slot for i, slot in enumerate(starters)}
 
 
+def first_round_bye_rosters(league: dict[str, Any], matchups: list[dict[str, Any]], week: int) -> set[int]:
+    """Recognize explicit null matchup IDs only in a complete first-round playoff feed."""
+    settings = league.get("settings") or {}
+    start, teams, league_size = (settings.get(k) for k in ("playoff_week_start", "playoff_teams", "num_teams"))
+    if not all(isinstance(x, int) for x in (start, teams, league_size)):
+        return set()
+    if week != start or not 2 <= teams <= league_size:
+        return set()
+    expected_byes = (1 << (teams - 1).bit_length()) - teams
+    if expected_byes == 0 or len(matchups) != league_size:
+        return set()
+    ids = [m.get("roster_id") for m in matchups]
+    if any(not isinstance(r, int) for r in ids) or len(set(ids)) != league_size:
+        return set()
+    if any("matchup_id" not in m for m in matchups):
+        return set()
+    byes = {m["roster_id"] for m in matchups if m["matchup_id"] is None}
+    groups = {}
+    for m in matchups:
+        if m["matchup_id"] is not None:
+            groups.setdefault(m["matchup_id"], []).append(m["roster_id"])
+    if len(byes) != expected_byes or any(len(g) != 2 for g in groups.values()):
+        return set()
+    return byes
+
+
 def build_weekly_matchup_context(
     league: dict[str, Any],
     state: pd.DataFrame,
     target_roster_id: int,
     week: int,
     enrichment: pd.DataFrame | None = None,
+    bye_roster_ids: set[int] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Derive the target team's live matchup view from validated Sleeper state."""
     if state.empty:
@@ -72,11 +99,21 @@ def build_weekly_matchup_context(
     if target_rows.empty:
         return pd.DataFrame(), {"status": "FAIL", "reason": "target_roster_not_found"}
     matchup_id = target_rows["matchup_id"].iloc[0]
-    pair = state[state["matchup_id"] == matchup_id].copy()
-    roster_ids = sorted(pair["roster_id"].dropna().astype(int).unique().tolist())
-    if len(roster_ids) != 2 or target_roster_id not in roster_ids:
-        return pd.DataFrame(), {"status": "FAIL", "reason": f"matchup_pair_invalid:{roster_ids}"}
-    opponent_roster_id = next(r for r in roster_ids if r != target_roster_id)
+    is_bye = bool(
+        target_roster_id in (bye_roster_ids or set())
+        and target_rows["matchup_id"].isna().all()
+        and set(target_rows["roster_assignment_source"]) == {"WEEKLY_MATCHUP_PLAYERS"}
+        and set(target_rows["starter_assignment_source"]) == {"WEEKLY_MATCHUP_STARTERS"}
+    )
+    if is_bye:
+        pair = target_rows.copy()
+        opponent_roster_id = None
+    else:
+        pair = state[state["matchup_id"] == matchup_id].copy()
+        roster_ids = sorted(pair["roster_id"].dropna().astype(int).unique().tolist())
+        if len(roster_ids) != 2 or target_roster_id not in roster_ids:
+            return pd.DataFrame(), {"status": "FAIL", "reason": f"matchup_pair_invalid:{roster_ids}"}
+        opponent_roster_id = next(r for r in roster_ids if r != target_roster_id)
 
     slots = _slot_by_starter_order(league)
     pair["side"] = pair["roster_id"].map(lambda r: "TARGET" if int(r) == target_roster_id else "OPPONENT")
@@ -117,11 +154,11 @@ def build_weekly_matchup_context(
     pair = pair[ordered].sort_values(["side", "is_starter", "starter_order", "player_name"], ascending=[False, False, True, True])
 
     target_name = target_rows["team_name"].iloc[0]
-    opponent_name = state[state["roster_id"] == opponent_roster_id]["team_name"].iloc[0]
+    opponent_name = None if is_bye else state[state["roster_id"] == opponent_roster_id]["team_name"].iloc[0]
     meta = {
-        "status": "PASS",
+        "status": "BYE" if is_bye else "PASS",
         "week": week,
-        "matchup_id": matchup_id,
+        "matchup_id": None if is_bye else matchup_id,
         "target_roster_id": target_roster_id,
         "target_team_name": target_name,
         "opponent_roster_id": opponent_roster_id,
@@ -131,8 +168,23 @@ def build_weekly_matchup_context(
 
 
 def build_weekly_matchup_summary(context: pd.DataFrame, meta: dict[str, Any], enrichment_status: str) -> pd.DataFrame:
+    if not context.empty and meta.get("status") == "BYE":
+        return pd.DataFrame([{
+            **meta,
+            "season": str(context["season"].iloc[0]),
+            "league_id": str(context["league_id"].iloc[0]),
+            "generated_from": "validated_sleeper_state",
+            "enrichment_status": enrichment_status,
+            "target_starter_count": int(context["is_starter"].sum()),
+            "target_bench_count": int((~context["is_starter"]).sum()),
+            "projection_coverage_rows": int(context["projection_available"].sum()),
+            "projection_context_rows": len(context),
+            "framework_ready": False,
+            "framework_gate": "HOLD_PLAYOFF_BYE",
+        }])
     if context.empty or meta.get("status") != "PASS":
-        return pd.DataFrame([{"status": "FAIL", "detail": meta.get("reason", "matchup context unavailable")}])
+        return pd.DataFrame([{"status": "FAIL", "detail": meta.get("reason", "matchup context unavailable"),
+                              "framework_ready": False, "framework_gate": "HOLD_MATCHUP_DERIVATION_FAILED"}])
 
     target = context[context["side"] == "TARGET"]
     opp = context[context["side"] == "OPPONENT"]
@@ -224,6 +276,28 @@ def build_weekly_matchup_summary(context: pd.DataFrame, meta: dict[str, Any], en
 def write_framework_packet(path: str | Path, context: pd.DataFrame, summary: pd.DataFrame) -> None:
     path = Path(path)
     row = summary.iloc[0].to_dict() if not summary.empty else {}
+    if context.empty or row.get("status") == "FAIL":
+        path.write_text(
+            "# Dynasty Framework Matchup Packet — Sleeper Input Layer\n\n"
+            "Matchup derivation failed; no opponent or lineup inferred.\n"
+            f"Reason: {row.get('detail', 'matchup context unavailable')}\n"
+            "Framework gate: HOLD_MATCHUP_DERIVATION_FAILED\n",
+            encoding="utf-8",
+        )
+        return
+    if row.get("status") == "BYE":
+        path.write_text(
+            "# Dynasty Framework Matchup Packet — Sleeper Input Layer\n\n"
+            f"Season: {row.get('season')}\nWeek: {row.get('week')}\n"
+            f"League ID: {row.get('league_id')}\n"
+            f"Target: {row.get('target_team_name')} (roster {row.get('target_roster_id')})\n"
+            "Matchup: PLAYOFF BYE — no opponent assigned\n"
+            "Framework gate: HOLD_PLAYOFF_BYE\n"
+            "Target-only roster context is available for preparation. "
+            "No opponent-relative CPI, WUS, FLEX or lineup lock is authorized.\n",
+            encoding="utf-8",
+        )
+        return
     lines = [
         "# Dynasty Framework Matchup Packet — Sleeper Input Layer",
         "",
